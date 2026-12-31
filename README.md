@@ -58,8 +58,8 @@ code for flashing firmware, factory reset or writing raw memory. Changes are rea
 confirm them. The protocol was worked out independently, so use the app at your own risk. See the
 [protocol notes](docs/protocol.md).
 
-The curve is a model of the filters, not a measurement. "Match Maxwell 2" is approximate and was fitted to
-values read by eye from [Audiophila's comparison](https://www.audiophila.com/compare/audeze-maxwell-2-vs-audeze-maxwell-2-anc).
+The curve is a model of the filters, not a measurement. The two "Match Maxwell 2" presets were fitted to
+GadgetryTech's B&K 5128 measurements on [headphonedatabase.com](https://headphonedatabase.com/measurements/).
 
 ## Tests
 

@@ -1,6 +1,6 @@
 [package]
 name = "maxwell-studio"
-version = "0.1.3"
+version = "0.1.6"
 edition = "2024"
 description = "Control panel and parametric EQ for the Audeze Maxwell 2 ANC"
 publish = false

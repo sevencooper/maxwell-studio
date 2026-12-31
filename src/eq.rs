@@ -167,19 +167,31 @@ pub fn starters() -> Vec<Starter> {
         bands
     };
     let p = Band::peak;
+    let low = |hz, q, gain| Band { kind: Kind::LowShelf, hz, q, gain };
     vec![
         Starter { name: "Flat", about: "All ten bands at 0 dB", bands: flat() },
         Starter {
-            name: "Match Maxwell 2",
-            about: "Approximates the non-ANC model, fitted to Audiophila's published comparison",
+            name: "Match Maxwell 2, ANC on",
+            about: "Closer to the regular model on its 5.9.1 firmware: more deep bass, softer upper mids. Fitted to GadgetryTech's measurements",
             bands: build(&[
-                (0, p(20., 1.23, -5.2)),
-                (1, p(42., 2.32, -1.5)),
-                (2, p(69., 2.77, 1.8)),
-                (3, p(229., 0.95, -2.7)),
-                (7, p(3535., 2.05, -3.7)),
-                (8, p(7260., 2.04, 2.0)),
-                (9, p(15320., 0.5, -3.0)),
+                (0, low(66., 0.9, 5.1)),
+                (2, p(127., 0.93, -1.9)),
+                (6, p(1640., 2.19, 3.9)),
+                (7, p(3520., 0.78, -5.5)),
+                (8, p(5260., 3.0, 3.4)),
+                (9, p(7560., 3.0, 1.2)),
+            ]),
+        },
+        Starter {
+            name: "Match Maxwell 2, ANC off",
+            about: "The same idea for listening with ANC off, which measures differently",
+            bands: build(&[
+                (0, low(67., 0.9, 5.8)),
+                (2, p(160., 1.42, -1.4)),
+                (6, p(1550., 2.95, 2.2)),
+                (7, p(4100., 0.59, -1.9)),
+                (8, p(5480., 3.0, 2.4)),
+                (9, p(7410., 1.53, 1.3)),
             ]),
         },
         Starter {
@@ -320,6 +332,8 @@ pub fn import(text: &str) -> Result<Imported, String> {
 mod tests {
     use super::*;
 
+    const MATCH: [(f32, f32, f32); 7] = [(50., 4.7, 5.2), (125., -1.9, -1.1), (250., -0.9, -0.6), (1000., -0.3, -0.2), (3150., -4.5, -1.1), (6300., -0.9, 0.9), (8000., -0.2, 0.4)];
+
     fn near(a: f32, b: f32, tol: f32) {
         assert!((a - b).abs() < tol, "{a} vs {b}");
     }
@@ -347,17 +361,19 @@ mod tests {
     }
 
     #[test]
-    fn match_profile_follows_the_chart() {
-        // Negated chart differences below 10 kHz.
-        let bands = starters()[1].bands;
-        for (hz, db) in [(32., -2.6), (68., 1.0), (240., -2.7), (1000., 0.), (3500., -3.9), (6000., 0.2)] {
-            near(total(&bands, hz), db, 1.0);
+    fn match_profiles_follow_the_measurements() {
+        // Regular model minus ANC model, 1/3-octave smoothed. Deep bass is capped at 6 dB.
+        let (on, off) = (starters()[1].bands, starters()[2].bands);
+        for (hz, a, b) in MATCH {
+            near(total(&on, hz), a, 0.8);
+            near(total(&off, hz), b, 0.8);
         }
+        assert!(peak(&on) < 6.1 && peak(&off) < 6.1);
     }
 
     #[test]
     fn json_round_trip_and_python_files() {
-        let bands = starters()[2].bands;
+        let bands = starters()[3].bands;
         assert_eq!(from_json(&to_json(&bands)).unwrap().bands, bands);
         let py = include_str!("../testdata/warmth-anc-on.json");
         assert_eq!(from_json(py).unwrap().bands, bands);
@@ -376,7 +392,7 @@ mod tests {
         assert_eq!(from_apo(shelf).unwrap().bands[0].kind, Kind::LowShelf);
         assert!(from_apo(&"Filter: ON PK Fc 100 Hz Gain 1 dB Q 1\n".repeat(11)).is_err());
         assert!(from_apo("hello").is_err());
-        let back = from_apo(&to_apo(&starters()[3].bands)).unwrap();
+        let back = from_apo(&to_apo(&starters()[4].bands)).unwrap();
         assert_eq!(back.bands[0].hz, 36.);
     }
 
