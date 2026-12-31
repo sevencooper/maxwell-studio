@@ -27,6 +27,11 @@ Tested on one headset with firmware v1.0.5.7. Close the Audeze app first, includ
 two programs cannot talk to the dongle at once. Firmware updates, dongle pairing and factory reset still
 need the Audeze app.
 
+## Download
+
+Get `Maxwell-Studio.exe` from the [latest release](https://github.com/sevencooper/maxwell-studio/releases/latest) and
+run it. There is nothing to install. It is not signed, so Windows may warn you the first time.
+
 ## Build
 
 Install [Rust](https://rustup.rs) with the MSVC toolchain, then:
@@ -65,6 +70,10 @@ GadgetryTech's B&K 5128 measurements on [headphonedatabase.com](https://headphon
 
 `cargo test` uses a simulated headset. One extra test, ignored by default, changes and restores settings on
 a real one: `cargo test live_ -- --ignored --nocapture`.
+
+## License
+
+[MIT](LICENSE). The libraries it uses have their own licenses, listed with each release.
 
 ---
 
