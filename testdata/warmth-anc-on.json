@@ -1,0 +1,75 @@
+{
+  "pid": "0x4ba9",
+  "bands": [
+    {
+      "band": 0,
+      "filter_type": 6,
+      "hz": 36,
+      "q": 0.75,
+      "gain_db": 1.5
+    },
+    {
+      "band": 1,
+      "filter_type": 6,
+      "hz": 64,
+      "q": 1.41,
+      "gain_db": 0
+    },
+    {
+      "band": 2,
+      "filter_type": 6,
+      "hz": 125,
+      "q": 1.41,
+      "gain_db": 0
+    },
+    {
+      "band": 3,
+      "filter_type": 6,
+      "hz": 250,
+      "q": 1.41,
+      "gain_db": 0
+    },
+    {
+      "band": 4,
+      "filter_type": 6,
+      "hz": 500,
+      "q": 1.41,
+      "gain_db": 0
+    },
+    {
+      "band": 5,
+      "filter_type": 6,
+      "hz": 1000,
+      "q": 1.41,
+      "gain_db": 0
+    },
+    {
+      "band": 6,
+      "filter_type": 6,
+      "hz": 2000,
+      "q": 1.41,
+      "gain_db": 0
+    },
+    {
+      "band": 7,
+      "filter_type": 6,
+      "hz": 5200,
+      "q": 1.6,
+      "gain_db": -1.5
+    },
+    {
+      "band": 8,
+      "filter_type": 6,
+      "hz": 9200,
+      "q": 1.1,
+      "gain_db": -1
+    },
+    {
+      "band": 9,
+      "filter_type": 6,
+      "hz": 16000,
+      "q": 1.0,
+      "gain_db": 0
+    }
+  ]
+}

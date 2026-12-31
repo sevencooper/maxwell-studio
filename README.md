@@ -1,0 +1,71 @@
+# Maxwell Studio
+
+An unofficial Windows control panel for the **Audeze Maxwell 2 ANC** headset, with a live
+ten-band parametric EQ. Written in Rust with [egui](https://github.com/emilk/egui).
+
+![Maxwell Studio](docs/screenshot.png)
+
+## Features
+
+- **Parametric EQ on the headset itself.** Drag points on the graph and hear the change as you go.
+  Peak, low shelf and high shelf filters in four user slots.
+- **All ten presets at a glance.** Click one to play it, or hover to preview its curve. Built-in presets
+  are read-only and can be copied into your own slots.
+- **Headset settings.** ANC and transparency, game/chat balance, mic noise removal, mic volume, sidetone,
+  announcement volume and auto power-off.
+- **Profiles.** Save your own, or import and export AutoEQ and Equalizer APO files.
+- **Live spectrum** of what the PC is playing. It is analysed in memory and never stored.
+- **Undo, compare and automatic backups** of each slot before its first change in a session.
+
+## Requirements
+
+- Windows x64
+- Maxwell 2 ANC with its USB dongle, USB ID `3329:4BA9`. Other Maxwell models and a direct USB cable
+  connection are not supported.
+
+Tested on one headset with firmware v1.0.5.7. Close the Audeze app first, including in the tray, because
+two programs cannot talk to the dongle at once. Firmware updates, dongle pairing and factory reset still
+need the Audeze app.
+
+## Build
+
+Install [Rust](https://rustup.rs) with the MSVC toolchain, then:
+
+```
+cargo build --release
+```
+
+The program is `target\release\maxwell-studio.exe`. Try it without a headset using `--demo`.
+
+## Using the graph
+
+| Action | Result |
+|---|---|
+| Drag a point | Change frequency and gain. Hold Shift for fine control |
+| Scroll, or drag the side handles | Change width (Q) |
+| Double-click | Add a point, or set one to 0 dB |
+| Right-click a point | Filter type and more |
+| Arrow keys | Nudge the selected point |
+| Space | Compare with the previous preset |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+
+Profiles and backups are in `%APPDATA%\Maxwell Studio`.
+
+## Safety
+
+Every packet comes from a fixed, range-checked list in [`src/protocol.rs`](src/protocol.rs). The app has no
+code for flashing firmware, factory reset or writing raw memory. Changes are read back from the headset to
+confirm them. The protocol was worked out independently, so use the app at your own risk. See the
+[protocol notes](docs/protocol.md).
+
+The curve is a model of the filters, not a measurement. "Match Maxwell 2" is approximate and was fitted to
+values read by eye from [Audiophila's comparison](https://www.audiophila.com/compare/audeze-maxwell-2-vs-audeze-maxwell-2-anc).
+
+## Tests
+
+`cargo test` uses a simulated headset. One extra test, ignored by default, changes and restores settings on
+a real one: `cargo test live_ -- --ignored --nocapture`.
+
+---
+
+Not affiliated with or endorsed by Audeze. Audeze and Maxwell are trademarks of their owner.
