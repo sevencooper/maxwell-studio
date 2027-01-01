@@ -54,6 +54,10 @@ pub mod icon {
     pub const SAVE: &str = "\u{E74E}";
     pub const COPY: &str = "\u{E8C8}";
     pub const REVERT: &str = "\u{E777}";
+    pub const BACK: &str = "\u{E72B}";
+    pub const TARGET: &str = "\u{E1D2}";
+    pub const HEAD: &str = "\u{E77B}";
+    pub const DOWN: &str = "\u{E70D}";
 }
 
 pub fn setup(ctx: &Context) {
@@ -143,6 +147,20 @@ pub fn caption(ui: &mut Ui, title: &str, value: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
     ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, title, body(13.5), TEXT);
     ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, value, body(13.0), DIM);
+}
+
+/// Small row with a name and a choice, opening a menu when clicked.
+pub fn choice(ui: &mut Ui, id: &str, title: &str, value: &str, current: bool) -> Response {
+    let id = ui.make_persistent_id(id);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let r = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().rect_filled(rect, 6.0, mix(SIDE, RAISED, fade(ui, id, r.hovered())));
+    let y = rect.center().y;
+    let (name, chosen) = if current { (TEXT, ACCENT) } else { (DIM, DIM) };
+    ui.painter().text(pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, title, body(13.0), name);
+    ui.painter().text(pos2(rect.right() - 24.0, y), Align2::RIGHT_CENTER, value, body(13.0), chosen);
+    glyph(ui, pos2(rect.right() - 12.0, y), icon::DOWN, 9.0, FAINT);
+    r
 }
 
 /// A row of choices with a highlight that slides to the chosen one.

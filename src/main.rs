@@ -4,6 +4,7 @@ mod audio;
 mod device;
 mod eq;
 mod graph;
+mod head;
 mod protocol;
 mod script;
 mod store;
@@ -38,6 +39,6 @@ fn main() -> eframe::Result {
     if hidden {
         viewport = viewport.with_active(false).with_position([-3000.0, 100.0]);
     }
-    let options = eframe::NativeOptions { viewport, centered: !hidden, ..Default::default() };
+    let options = eframe::NativeOptions { viewport, centered: !hidden, multisampling: 4, ..Default::default() };
     eframe::run_native("Maxwell Studio", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo, script)))))
 }

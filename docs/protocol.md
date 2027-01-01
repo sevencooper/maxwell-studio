@@ -31,6 +31,11 @@ Replies start with `05 5B`, and later notifications with `05 5D`.
 - Reads can lag an acknowledged write by up to about 0.2 s.
 - Mic volume did not change while the mic was idle.
 
+## Head tracking
+
+`0900`: `2e 00 v` switches the stream, where `80` is on and `00` off. Samples arrive as
+input report `0A`, read normally and not polled: w, x, y, z as 32-bit floats.
+
 ## EQ, command `2E30`
 
 | Operation | Data |

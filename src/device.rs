@@ -3,7 +3,9 @@
 //! The UI records what it wants in `State`. The newest value per control wins, so dragging never
 //! builds a backlog. Every write is acknowledged, then read back before it counts as stored.
 use crate::eq::{Band, Bands, BANDS};
+use crate::head::Quat;
 use crate::protocol::{Key, Reply, Request, DONGLE, REPORT, SLOTS, USER_SLOTS, VID};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -36,6 +38,41 @@ impl Want {
     }
 }
 
+/// Remembers which preset belongs to each ANC mode.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
+#[serde(default)]
+pub struct Link {
+    /// By ANC mode.
+    pub slots: [Option<u8>; 3],
+    mode: Option<u16>,
+    active: Option<u8>,
+}
+
+impl Link {
+    /// Start following, keeping what plays now for the current mode.
+    pub fn begin(&mut self, mode: Option<u16>, active: Option<u8>) {
+        (self.mode, self.active) = (mode, active);
+        if let (Some(m), Some(a)) = (mode, active) {
+            self.slots[m as usize % 3] = Some(a);
+        }
+    }
+    /// Returns a preset to switch to. A preset change within a mode becomes that mode's choice.
+    fn step(&mut self, mode: u16, active: u8, picking: bool) -> Option<u8> {
+        let (entered, changed) = (self.mode != Some(mode), self.active != Some(active));
+        (self.mode, self.active) = (Some(mode), Some(active));
+        let slot = self.slots.get_mut(mode as usize)?;
+        match *slot {
+            Some(s) if entered && !picking && s < SLOTS => (s != active).then_some(s),
+            _ => {
+                if changed || slot.is_none() {
+                    *slot = Some(active);
+                }
+                None
+            }
+        }
+    }
+}
+
 pub struct State {
     pub status: Status,
     pub battery: Option<u8>,
@@ -48,6 +85,14 @@ pub struct State {
     /// Set by the UI. Polling slows down when nobody is looking.
     pub watched: bool,
     pub quit: bool,
+    /// Set to switch presets along with the ANC mode.
+    pub link: Option<Link>,
+    /// Set by the UI while the head view is open.
+    pub track: bool,
+    /// The headset is streaming its orientation.
+    tracking: bool,
+    /// Latest head orientation while tracking.
+    pub pose: Option<Quat>,
     values: BTreeMap<Key, u16>,
     active: Option<u8>,
     slots: [Option<Bands>; SLOTS as usize],
@@ -67,6 +112,10 @@ impl State {
             errors: vec![],
             watched: true,
             quit: false,
+            link: None,
+            track: false,
+            tracking: false,
+            pose: None,
             values: BTreeMap::new(),
             active: None,
             slots: [None; SLOTS as usize],
@@ -103,6 +152,14 @@ impl State {
     pub fn saving(&self) -> bool {
         self.wanted().any(|w| matches!(w, Want::Band(..)))
     }
+    /// Move to the preset that belongs to the ANC mode, if it changed.
+    fn follow(&mut self) {
+        let (Some(mode), Some(active)) = (self.values.get(&Key::Anc).copied(), self.active) else { return };
+        let picking = self.queue.iter().any(|w| matches!(w, Want::Active(_)));
+        if let Some(slot) = self.link.as_mut().and_then(|l| l.step(mode, active, picking)) {
+            self.push(Want::Active(slot));
+        }
+    }
     fn push(&mut self, want: Want) {
         // An edit must land in the slot order the user made it, so a repeated target moves last.
         self.queue.retain(|w| !w.same_target(&want));
@@ -119,10 +176,10 @@ pub struct Device(Arc<(Mutex<State>, Condvar)>);
 impl Device {
     pub fn start(demo: Option<Status>, wake: Wake, backup: Backup) -> Self {
         let device = Device(Arc::new((Mutex::new(State::new()), Condvar::new())));
-        let mut worker = Worker { device: device.clone(), wake, backup, backed_up: vec![] };
+        let mut worker = Worker { device: device.clone(), wake, backup, backed_up: vec![], tracking: false };
         let connect: Connect = if let Some(status) = demo {
             Box::new(move || match status {
-                Status::Ready => Ok(Box::new(Sim::default()) as Box<dyn Link>),
+                Status::Ready => Ok(Box::new(Sim::default()) as Box<dyn Port>),
                 other => Err(other),
             })
         } else {
@@ -148,6 +205,13 @@ impl Device {
         let changed = (0..BANDS).filter(|&i| now[i] != bands[i]);
         self.want(changed.map(|i| Want::Band(slot, i as u8, bands[i])).collect::<Vec<_>>());
     }
+    pub fn set_track(&self, on: bool) {
+        let mut state = self.state();
+        if state.track != on {
+            state.track = on;
+            self.0.1.notify_one();
+        }
+    }
     pub fn set_watched(&self, watched: bool) {
         let mut state = self.state();
         if state.watched != watched {
@@ -155,13 +219,14 @@ impl Device {
             self.0.1.notify_one();
         }
     }
-    /// Let queued edits finish, up to `limit`.
+    /// Let queued edits finish and tracking stop, up to `limit`.
     pub fn finish(&self, limit: Duration) {
+        self.set_track(false);
         let end = Instant::now() + limit;
         while Instant::now() < end {
             {
                 let state = self.state();
-                if state.status != Status::Ready || state.wanted().next().is_none() {
+                if state.status != Status::Ready || (state.wanted().next().is_none() && !state.tracking) {
                     break;
                 }
             }
@@ -181,18 +246,20 @@ pub enum LinkError {
     Refused(String),
 }
 
-pub trait Link {
+pub trait Port {
     fn ask(&mut self, request: &Request, timeout: Duration) -> Result<Reply, LinkError>;
+    /// Wait briefly and return the newest head orientation, if one arrived.
+    fn pose(&mut self, time: Duration) -> Result<Option<Quat>, LinkError>;
 }
 
-type Connect = Box<dyn Fn() -> Result<Box<dyn Link>, Status> + Send>;
+type Connect = Box<dyn Fn() -> Result<Box<dyn Port>, Status> + Send>;
 
 struct Hid {
     device: hidapi::HidDevice,
     stream: [crate::protocol::Stream; 2],
 }
 
-fn connect_hid() -> Result<Box<dyn Link>, Status> {
+fn connect_hid() -> Result<Box<dyn Port>, Status> {
     if crate::system::audeze_app_running() {
         return Err(Status::OtherApp);
     }
@@ -223,7 +290,7 @@ impl Hid {
     }
 }
 
-impl Link for Hid {
+impl Port for Hid {
     fn ask(&mut self, request: &Request, timeout: Duration) -> Result<Reply, LinkError> {
         let report = request.report().ok_or_else(|| LinkError::Refused("Value out of range".into()))?;
         if self.device.write(&report).ok() != Some(REPORT) {
@@ -250,6 +317,23 @@ impl Link for Hid {
         }
         Err(LinkError::Silent)
     }
+    fn pose(&mut self, time: Duration) -> Result<Option<Quat>, LinkError> {
+        // Orientation comes as ordinary input reports, apart from the polled replies.
+        let (mut newest, mut wait) = (None, time.as_millis() as i32);
+        let mut buf = [0u8; REPORT];
+        for _ in 0..100 {
+            match self.device.read_timeout(&mut buf, wait) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(pose) = crate::protocol::pose(&buf[..n]) {
+                        (newest, wait) = (Some(pose), 0);
+                    }
+                }
+                Err(_) => return Err(LinkError::Gone),
+            }
+        }
+        Ok(newest)
+    }
 }
 
 struct Worker {
@@ -257,6 +341,8 @@ struct Worker {
     wake: Wake,
     backup: Backup,
     backed_up: Vec<u8>,
+    /// The headset is streaming its orientation.
+    tracking: bool,
 }
 
 const BAND_GAP: Duration = Duration::from_millis(if cfg!(test) { 2 } else { 60 });
@@ -264,21 +350,21 @@ const SETTLE: Duration = Duration::from_millis(1500);
 const REPLY: Duration = Duration::from_millis(700);
 
 /// Reads are safe to repeat once. Writes never are.
-fn read(link: &mut dyn Link, request: Request) -> Result<Reply, LinkError> {
+fn read(link: &mut dyn Port, request: Request) -> Result<Reply, LinkError> {
     match link.ask(&request, REPLY) {
         Err(LinkError::Silent | LinkError::Refused(_)) => link.ask(&request, REPLY),
         other => other,
     }
 }
 
-fn number(link: &mut dyn Link, request: Request) -> Result<u16, LinkError> {
+fn number(link: &mut dyn Port, request: Request) -> Result<u16, LinkError> {
     match read(link, request)? {
         Reply::Value(v) => Ok(v),
         _ => Err(LinkError::Refused("Unexpected reply".into())),
     }
 }
 
-fn bands(link: &mut dyn Link, slot: u8) -> Result<Bands, LinkError> {
+fn bands(link: &mut dyn Port, slot: u8) -> Result<Bands, LinkError> {
     match read(link, Request::ReadSlot(slot))? {
         Reply::Bands(b) => Ok(*b),
         _ => Err(LinkError::Refused("Unexpected reply".into())),
@@ -321,7 +407,7 @@ impl Worker {
     /// Sleep until there is work. True means the app is closing.
     fn wait(&self, time: Duration) -> bool {
         let guard = self.device.state();
-        let idle = |s: &mut State| !s.quit && s.queue.is_empty();
+        let idle = |s: &mut State| !s.quit && s.queue.is_empty() && !(s.track && s.watched && s.status == Status::Ready);
         self.device.0.1.wait_timeout_while(guard, time, idle).map(|(s, _)| s.quit).unwrap_or(true)
     }
 
@@ -330,6 +416,8 @@ impl Worker {
         let dropped = state.wanted().next().is_some();
         state.queue.clear();
         state.in_flight = None;
+        state.pose = None;
+        state.tracking = false;
         if dropped {
             state.errors.push("The headset disconnected before the last change was stored.".into());
         }
@@ -341,7 +429,7 @@ impl Worker {
     }
 
     /// Runs until the connection ends. Returns the status to show.
-    fn session(&mut self, link: &mut dyn Link) -> Status {
+    fn session(&mut self, link: &mut dyn Port) -> Status {
         let mut result = self.load(link);
         if let Err(LinkError::Refused(why)) = result {
             self.update(|s| s.errors.push(why));
@@ -368,7 +456,8 @@ impl Worker {
         }
     }
 
-    fn talk(&mut self, link: &mut dyn Link) -> Result<(), LinkError> {
+    fn talk(&mut self, link: &mut dyn Port) -> Result<(), LinkError> {
+        self.tracking = false;
         let (mut quick, mut slow) = (Instant::now(), Instant::now());
         let mut last_band: Option<Instant> = None;
         loop {
@@ -378,14 +467,16 @@ impl Worker {
             {
                 std::thread::sleep(rest);
             }
-            let (want, watched) = {
+            let (want, watched, linked, track) = {
                 let mut state = self.device.state();
                 if state.quit {
-                    return Ok(());
+                    drop(state);
+                    return self.track(link, false);
                 }
+                state.follow();
                 let want = (!state.queue.is_empty()).then(|| state.queue.remove(0));
                 state.in_flight = want;
-                (want, state.watched)
+                (want, state.watched, state.link.is_some(), state.track && state.watched)
             };
             if let Some(want) = want {
                 let result = self.apply(link, want);
@@ -397,23 +488,55 @@ impl Worker {
                 quick = Instant::now();
                 continue;
             }
-            if quick.elapsed() > Duration::from_secs(if watched { 2 } else { 15 }) {
+            self.track(link, track)?;
+            // The ANC button only shows up by asking, so keep asking while presets follow it.
+            if quick.elapsed() > Duration::from_secs(if watched || linked { 2 } else { 15 }) {
                 if crate::system::audeze_app_running() {
                     return Err(LinkError::Gone);
                 }
                 self.poll(link)?;
+                self.device.state().follow();
                 quick = Instant::now();
             }
             if slow.elapsed() > Duration::from_secs(if watched { 30 } else { 300 }) {
                 self.poll_rest(link)?;
                 slow = Instant::now();
             }
-            self.wait(Duration::from_millis(if watched { 500 } else { 5000 }));
+            if self.tracking {
+                if let Some(pose) = link.pose(Duration::from_millis(30))? {
+                    self.update(|s| s.pose = Some(pose));
+                }
+            } else {
+                self.wait(Duration::from_millis(if watched { 500 } else if linked { 2000 } else { 5000 }));
+            }
         }
     }
 
+    fn track(&mut self, link: &mut dyn Port, on: bool) -> Result<(), LinkError> {
+        if self.tracking == on {
+            return Ok(());
+        }
+        let mut sent = link.ask(&Request::HeadTracking(on), REPLY);
+        if on && matches!(sent, Err(LinkError::Refused(_))) {
+            // It refuses when already on, for example after a crash.
+            link.ask(&Request::HeadTracking(false), REPLY)?;
+            std::thread::sleep(Duration::from_millis(300));
+            sent = link.ask(&Request::HeadTracking(true), REPLY);
+        }
+        self.tracking = on && sent.is_ok();
+        let mut state = self.device.state();
+        state.pose = None;
+        state.tracking = self.tracking;
+        if on && sent.is_err() {
+            state.track = false;
+        }
+        drop(state);
+        (self.wake)();
+        sent.map(|_| ())
+    }
+
     /// Active slot first, so the graph appears right away.
-    fn load(&mut self, link: &mut dyn Link) -> Result<(), LinkError> {
+    fn load(&mut self, link: &mut dyn Port) -> Result<(), LinkError> {
         let active = number(link, Request::ActiveSlot)? as u8;
         let shown = bands(link, active)?;
         self.update(|s| {
@@ -442,7 +565,7 @@ impl Worker {
     }
 
     /// Things that change from buttons on the headset.
-    fn poll(&mut self, link: &mut dyn Link) -> Result<(), LinkError> {
+    fn poll(&mut self, link: &mut dyn Port) -> Result<(), LinkError> {
         let anc = number(link, Request::Get(Key::Anc))?;
         let active = number(link, Request::ActiveSlot)? as u8;
         let muted = number(link, Request::MicMuted)? == 0;
@@ -458,7 +581,7 @@ impl Worker {
         Ok(())
     }
 
-    fn poll_rest(&mut self, link: &mut dyn Link) -> Result<(), LinkError> {
+    fn poll_rest(&mut self, link: &mut dyn Port) -> Result<(), LinkError> {
         for key in Key::ALL {
             // One unsupported setting should not take the rest down.
             match number(link, Request::Get(key)) {
@@ -476,7 +599,7 @@ impl Worker {
         Ok(())
     }
 
-    fn apply(&mut self, link: &mut dyn Link, want: Want) -> Result<(), LinkError> {
+    fn apply(&mut self, link: &mut dyn Port, want: Want) -> Result<(), LinkError> {
         match want {
             Want::Setting(key, value) => {
                 // The official app only writes sidetone when it differs, so do the same.
@@ -520,7 +643,7 @@ impl Worker {
         Ok(())
     }
 
-    fn write_band(&mut self, link: &mut dyn Link, slot: u8, i: u8, band: Band) -> Result<(), LinkError> {
+    fn write_band(&mut self, link: &mut dyn Port, slot: u8, i: u8, band: Band) -> Result<(), LinkError> {
         if !USER_SLOTS.contains(&slot) {
             return Err(LinkError::Refused("Built-in presets cannot be changed.".into()));
         }
@@ -572,6 +695,7 @@ pub struct Sim {
     pub lag: Duration,
     late: Vec<(Instant, Request)>,
     pub lossy: bool,
+    tracking: Option<Instant>,
 }
 
 impl Default for Sim {
@@ -616,18 +740,22 @@ impl Default for Sim {
             lag: Duration::from_millis(80),
             late: vec![],
             lossy: false,
+            tracking: None,
         }
     }
 }
 
-impl Link for Sim {
+impl Port for Sim {
     fn ask(&mut self, request: &Request, _: Duration) -> Result<Reply, LinkError> {
         std::thread::sleep(self.delay);
         request.report().ok_or_else(|| LinkError::Refused("Value out of range".into()))?;
         if self.silent && *request != Request::DongleVersion {
             return Err(LinkError::Silent);
         }
-        if matches!(request, Request::Set(..) | Request::Select(_) | Request::WriteBand(..)) {
+        if let Request::HeadTracking(on) = request {
+            self.tracking = on.then(Instant::now);
+        }
+        if matches!(request, Request::Set(..) | Request::Select(_) | Request::WriteBand(..) | Request::HeadTracking(_)) {
             self.writes.lock().unwrap().push(*request);
             if !self.lossy {
                 self.late.push((Instant::now() + self.lag, *request));
@@ -655,8 +783,17 @@ impl Link for Sim {
             Request::HeadsetVersion | Request::DongleVersion => Reply::Text("v1.0.5.7".into()),
             Request::ActiveSlot => Reply::Value(self.active as u16),
             Request::ReadSlot(s) => Reply::Bands(Box::new(self.slots[s as usize])),
-            Request::Set(..) | Request::Select(_) | Request::WriteBand(..) => Reply::Done,
+            Request::Set(..) | Request::Select(_) | Request::WriteBand(..) | Request::HeadTracking(_) => Reply::Done,
         })
+    }
+    fn pose(&mut self, _: Duration) -> Result<Option<Quat>, LinkError> {
+        std::thread::sleep(Duration::from_millis(16));
+        Ok(self.tracking.map(|t| {
+            let t = t.elapsed().as_secs_f32();
+            let wave = |speed: f32, size: f32| (t * speed).sin() * size;
+            let turn = Quat::about([0.0, 0.0, 1.0], wave(0.9, -0.7));
+            turn.then(Quat::about([1.0, 0.0, 0.0], wave(1.3, 0.25))).then(Quat::about([0.0, 1.0, 0.0], wave(0.7, 0.2)))
+        }))
     }
 }
 
@@ -683,6 +820,7 @@ mod tests {
                 if backup_ok { Ok(()) } else { Err("disk full".into()) }
             }),
             backed_up: vec![],
+            tracking: false,
         };
         let connect: Connect = Box::new(move || {
             let mut sim = Sim { writes: w.clone(), delay: Duration::from_millis(1), ..Default::default() };
@@ -745,6 +883,65 @@ mod tests {
     }
 
     #[test]
+    fn presets_follow_the_anc_mode() {
+        let r = rig(|_| {}, true);
+        until(&r.device, |s| s.status == Status::Ready);
+        let mut link = Link { slots: [Some(2), None, Some(7)], ..Default::default() };
+        link.begin(Some(1), Some(6));
+        r.device.state().link = Some(link);
+        let anc = |v| {
+            r.device.want([Want::Setting(Key::Anc, v)]);
+            until(&r.device, |s| settled(s) && s.link.as_ref().unwrap().mode == Some(v) && s.link.as_ref().unwrap().active == s.active);
+            r.device.state().active()
+        };
+        assert_eq!(anc(0), Some(2));
+        // Picking another preset makes it this mode's choice.
+        r.device.want([Want::Active(3)]);
+        until(&r.device, |s| settled(s) && s.link.as_ref().unwrap().slots[0] == Some(3));
+        assert_eq!(anc(2), Some(7));
+        assert_eq!(anc(1), Some(6));
+        assert_eq!(anc(0), Some(3));
+        assert_eq!(r.device.state().link.as_ref().unwrap().slots, [Some(3), Some(6), Some(7)]);
+    }
+
+    #[test]
+    fn link_rules() {
+        let mut l = Link { slots: [Some(2), None, None], ..Default::default() };
+        // ANC was switched on while the app was closed.
+        assert_eq!(l.step(0, 6, false), Some(2));
+        // The switch failed, so the old preset must not replace the choice.
+        assert_eq!((l.step(0, 6, false), l.slots[0]), (None, Some(2)));
+        // A mode without a choice takes what is playing.
+        assert_eq!((l.step(1, 2, false), l.slots[1]), (None, Some(2)));
+        // A preset picked together with the mode wins.
+        assert_eq!(l.step(0, 2, true), None);
+        assert_eq!((l.step(0, 9, false), l.slots[0]), (None, Some(9)));
+        // Damaged settings are ignored.
+        l.slots[2] = Some(200);
+        assert_eq!((l.step(2, 9, false), l.step(7, 9, false)), (None, None));
+    }
+
+    #[test]
+    fn tracking_runs_only_while_wanted() {
+        let r = rig(|_| {}, true);
+        until(&r.device, |s| s.status == Status::Ready);
+        assert!(r.device.state().pose.is_none());
+        r.device.set_track(true);
+        until(&r.device, |s| s.pose.is_some());
+        r.device.set_track(false);
+        until(&r.device, |s| s.pose.is_none());
+        r.device.set_track(true);
+        until(&r.device, |s| s.pose.is_some());
+        r.device.finish(Duration::from_secs(1));
+        let want = [true, false, true, false].map(Request::HeadTracking);
+        let end = Instant::now() + Duration::from_secs(2);
+        while r.writes.lock().unwrap().len() < 4 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*r.writes.lock().unwrap(), want);
+    }
+
+    #[test]
     fn changing_the_level_leaves_sidetone_off() {
         let r = rig(|s| { s.values.insert(Key::Sidetone, 0); }, true);
         until(&r.device, |s| s.status == Status::Ready);
@@ -793,6 +990,33 @@ mod tests {
         r.device.want([Want::Active(3)]);
         assert!(settled(&r.device.state()));
         assert_eq!(r.device.state().dongle_version.as_deref(), Some("v1.0.5.7"));
+    }
+
+    /// Switches tracking on, prints 20 seconds of orientation, and switches it off on the REAL headset:
+    /// `cargo test live_head -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_head() {
+        let mut link = connect_hid().expect("headset");
+        let on = link.ask(&Request::HeadTracking(true), REPLY);
+        println!("on: {on:?}");
+        let start = Instant::now();
+        let mut failed = None;
+        while on.is_ok() && failed.is_none() && start.elapsed() < Duration::from_secs(20) {
+            match link.pose(Duration::from_millis(100)) {
+                Ok(Some(q)) => println!("{:.3} {:?}", start.elapsed().as_secs_f32(), q.0),
+                Ok(None) => {}
+                Err(e) => failed = Some(e),
+            }
+        }
+        let off = link.ask(&Request::HeadTracking(false), REPLY);
+        println!("off: {off:?}");
+        // Nothing may arrive once it is off.
+        std::thread::sleep(Duration::from_millis(500));
+        while let Ok(Some(_)) = link.pose(Duration::from_millis(30)) {}
+        let after = link.pose(Duration::from_secs(1));
+        println!("after: {after:?}");
+        assert!(on.is_ok() && off.is_ok() && failed.is_none() && after == Ok(None));
     }
 
     /// Changes and restores every setting on the REAL headset. Lower the volume first:

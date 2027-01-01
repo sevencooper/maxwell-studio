@@ -2,6 +2,7 @@ use crate::audio::Spectrum;
 use crate::device::{Device, Status, Want};
 use crate::eq::{self, Band, Bands, Kind, BANDS, MAX_GAIN, MAX_HZ, MAX_Q, MIN_HZ, MIN_Q};
 use crate::graph::{self, Graph};
+use crate::head::{self, HeadView};
 use crate::protocol::{Key as Set, AUTO_OFF_MINUTES, SLOTS, USER_SLOTS};
 use crate::script::Script;
 use crate::store::{Config, Store};
@@ -52,6 +53,9 @@ pub struct App {
     picked: (mpsc::Sender<Picked>, mpsc::Receiver<Picked>),
     script: Option<Script>,
     demo: bool,
+    head: HeadView,
+    /// When the head view was opened, while it is open.
+    head_open: Option<Instant>,
 }
 
 impl App {
@@ -70,6 +74,7 @@ impl App {
         let wake: crate::device::Wake = std::sync::Arc::new(move || ctx.request_repaint());
         let backups = store.clone();
         let device = Device::start(demo, wake.clone(), Box::new(move |slot, bands| backups.backup(slot, bands)));
+        device.state().link = config.anc_eq.then(|| config.anc_link.clone());
         App {
             device,
             profiles: store.profiles(),
@@ -90,6 +95,8 @@ impl App {
             picked: mpsc::channel(),
             script,
             demo: demo.is_some(),
+            head: HeadView::default(),
+            head_open: None,
         }
     }
 
@@ -154,6 +161,10 @@ impl App {
     fn tick(&mut self, ctx: &Context) {
         let (minimized, focused) = ctx.input(|i| (i.viewport().minimized == Some(true), i.focused));
         self.device.set_watched(!minimized);
+        if self.device.state().status != Status::Ready {
+            self.head_open = None;
+        }
+        self.device.set_track(self.head_open.is_some());
         let errors = std::mem::take(&mut self.device.state().errors);
         if let Some(e) = errors.last() {
             self.say(e.clone(), true);
@@ -210,11 +221,53 @@ impl App {
                 Err(e) => self.say(e, true),
             }
         }
+        self.sync_link();
         if self.config != self.saved_config && !ctx.input(|i| i.pointer.any_down()) {
             if let Err(e) = self.store.save(&self.config) {
                 self.say(format!("Could not save settings: {e}"), true);
             }
             self.saved_config = self.config.clone();
+        }
+    }
+
+    /// The headset thread learns preset choices, so copy them into the saved settings.
+    fn sync_link(&mut self) {
+        if let Some(link) = &self.device.state().link {
+            self.config.anc_link = link.clone();
+        }
+    }
+
+    fn link_anc(&mut self, on: bool) {
+        self.config.anc_eq = on;
+        let mut state = self.device.state();
+        let now = (state.setting(Set::Anc), state.active());
+        state.link = on.then(|| {
+            let mut link = self.config.anc_link.clone();
+            link.begin(now.0, now.1);
+            link
+        });
+    }
+
+    fn anc_presets(&mut self, ui: &mut Ui, mode: Option<u16>) {
+        for (i, title) in ["ANC", "Transparency", "Off"].into_iter().enumerate() {
+            let current = mode == Some(i as u16);
+            let chosen = self.config.anc_link.slots[i].filter(|s| *s < SLOTS);
+            let value = chosen.map_or("Not chosen yet".to_owned(), |s| self.name(s).to_owned());
+            let r = theme::choice(ui, title, title, &value, current);
+            Popup::menu(&r).show(|ui| {
+                ui.set_width(200.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for slot in 0..SLOTS {
+                    if !theme::row(ui, "", &self.name(slot).to_owned(), "", true).clicked() {
+                        continue;
+                    }
+                    if current {
+                        self.select(slot);
+                    } else if let Some(link) = &mut self.device.state().link {
+                        link.slots[i] = Some(slot);
+                    }
+                }
+            });
         }
     }
 
@@ -234,6 +287,15 @@ impl App {
 
     fn keys(&mut self, ctx: &Context) {
         if ctx.egui_wants_keyboard_input() || Popup::is_any_open(ctx) {
+            return;
+        }
+        if self.head_open.is_some() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+                self.head.recenter();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.head_open = None;
+            }
             return;
         }
         let user = self.last_active.filter(|s| USER_SLOTS.contains(s));
@@ -263,8 +325,9 @@ impl App {
             (s.status, s.battery, s.mic_muted)
         };
         let ready = status == Status::Ready;
-        let get = |k| self.device.state().setting(k);
-        let set = |k, v| self.device.want([Want::Setting(k, v)]);
+        let device = self.device.clone();
+        let get = |k| device.state().setting(k);
+        let set = |k, v| device.want([Want::Setting(k, v)]);
 
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
         ui.painter().text(head.left_top() + vec2(0.0, 13.0), Align2::LEFT_CENTER, "Maxwell 2 ANC", semi(19.0), TEXT);
@@ -301,6 +364,24 @@ impl App {
                     }
                 },
             );
+            ui.add_space(4.0);
+            let linked = self.config.anc_eq;
+            theme::explain(
+                ui,
+                "Switches to a different preset when you change ANC mode, here or with the button on the headset. \
+                 Whatever you pick in a mode is remembered for it. Works while Maxwell Studio is running.",
+                |ui| {
+                    if theme::toggle(ui, "anc eq", "Separate EQ for each mode", linked) {
+                        self.link_anc(!linked);
+                    }
+                },
+            );
+            if linked {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    self.anc_presets(ui, get(Set::Anc));
+                });
+            }
             ui.add_space(20.0);
 
             theme::explain(
@@ -512,6 +593,10 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let gear = theme::button(ui, icon::GEAR, "", true).on_hover_text("Settings");
                 Popup::menu(&gear).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
+                if theme::button(ui, icon::HEAD, "", true).on_hover_text("Head tracking").clicked() {
+                    self.head.recenter();
+                    self.head_open = Some(Instant::now());
+                }
                 let library = theme::button(ui, icon::LIBRARY, "Profiles", true);
                 Popup::menu(&library)
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -783,6 +868,68 @@ impl App {
         p.text(rect.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, text, body(14.0), DIM);
     }
 
+    fn head_view(&mut self, ui: &mut Ui, opened: Instant) {
+        let pose = self.device.state().pose;
+        let q = self.head.follow(pose);
+        let live = theme::fade(ui, Id::unique("head live"), pose.is_some());
+        ui.horizontal(|ui| {
+            ui.set_height(36.0);
+            if theme::button(ui, icon::BACK, "", true).on_hover_text("Back to the EQ (Esc)").clicked() {
+                self.head_open = None;
+            }
+            ui.label(RichText::new("Head tracking").font(semi(20.0)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tip = "Look straight ahead, then click. Shortcut: Space";
+                if theme::button(ui, icon::TARGET, "Recenter", pose.is_some()).on_hover_text(tip).clicked() {
+                    self.head.recenter();
+                }
+                ui.add_space(4.0);
+                ui.allocate_ui(vec2(210.0, 34.0), |ui| {
+                    if let Some(v) = theme::segmented(ui, "head side", Some(self.head.behind as usize), &["Mirror", "From behind"]) {
+                        self.head.behind = v == 1;
+                    }
+                });
+            });
+        });
+        let height = (ui.available_height() - 72.0 - 34.0).max(180.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        ui.painter().rect_filled(rect, 12.0, SIDE);
+        self.head.paint(&ui.painter_at(rect), rect.shrink(12.0), q, live);
+        if pose.is_none() {
+            let text = if opened.elapsed() > Duration::from_secs(4) {
+                "No motion data is arriving from the headset."
+            } else {
+                "Starting\u{2026}"
+            };
+            ui.painter().text(rect.center_top() + vec2(0.0, 28.0), Align2::CENTER_CENTER, text, body(14.0), DIM);
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else {
+            // Keep easing between samples.
+            ui.ctx().request_repaint();
+        }
+
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+        let width = (row.width() - 12.0) / 3.0;
+        let names = [("Turn", "left", "right"), ("Nod", "down", "up"), ("Tilt", "left", "right")];
+        for (i, (angle, (name, less, more))) in head::angles(q).into_iter().zip(names).enumerate() {
+            let cell = Rect::from_min_size(row.min + vec2(i as f32 * (width + 6.0), 0.0), vec2(width, row.height()));
+            ui.painter().rect_filled(cell, 9.0, SIDE);
+            let n = angle.round();
+            let text = if pose.is_none() {
+                "\u{2013}".into()
+            } else if n == 0.0 {
+                "0\u{B0}".into()
+            } else {
+                format!("{}\u{B0} {}", n.abs(), if n < 0.0 { less } else { more })
+            };
+            ui.painter().text(cell.center() - vec2(0.0, 13.0), Align2::CENTER_CENTER, name, body(12.5), DIM);
+            ui.painter().text(cell.center() + vec2(0.0, 10.0), Align2::CENTER_CENTER, text, semi(17.0), TEXT);
+        }
+        let (foot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        let hint = "Just for fun. It doesn't change your sound, and tracking stops when you leave this view.";
+        ui.painter().text(foot.left_center(), Align2::LEFT_CENTER, hint, body(12.0), FAINT);
+    }
+
     fn main(&mut self, ui: &mut Ui) {
         let (status, active) = {
             let s = self.device.state();
@@ -796,6 +943,10 @@ impl App {
         let usable = matches!(status, Status::Ready | Status::Starting);
         if !usable {
             self.message(ui, ui.max_rect(), status);
+            return;
+        }
+        if let Some(opened) = self.head_open {
+            self.head_view(ui, opened);
             return;
         }
         // Set again below by whatever is hovered this frame.
@@ -884,6 +1035,11 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.device.finish(Duration::from_secs(2));
+        // Presets may have been learned while the window was minimized.
+        self.sync_link();
+        if self.config != self.saved_config {
+            let _ = self.store.save(&self.config);
+        }
     }
 }
 

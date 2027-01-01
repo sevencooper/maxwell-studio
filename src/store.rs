@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub slot_names: [String; 4],
     pub spectrum: bool,
+    /// Switch presets along with the ANC mode.
+    pub anc_eq: bool,
+    pub anc_link: crate::device::Link,
 }
 
 impl Default for Config {
@@ -17,6 +20,8 @@ impl Default for Config {
         Config {
             slot_names: std::array::from_fn(|i| format!("EQ {}", i + 1)),
             spectrum: true,
+            anc_eq: false,
+            anc_link: Default::default(),
         }
     }
 }

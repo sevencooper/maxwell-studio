@@ -13,9 +13,30 @@ ten-band parametric EQ. Written in Rust with [egui](https://github.com/emilk/egu
   are read-only and can be copied into your own slots.
 - **Headset settings.** ANC and transparency, game/chat balance, mic noise removal, mic volume, sidetone,
   announcement volume and auto power-off.
+- **[Separate EQ for each ANC mode](#separate-eq-for-each-anc-mode).** The preset follows ANC, transparency and off.
+- **[Head tracking view](#head-tracking-view).** A 3D head that follows yours.
 - **Profiles.** Save your own, or import and export AutoEQ and Equalizer APO files.
 - **Live spectrum** of what the PC is playing. It is analysed in memory and never stored.
 - **Undo, compare and automatic backups** of each slot before its first change in a session.
+
+### Separate EQ for each ANC mode
+
+The headset can sound different with ANC on and off, so each mode can have its own preset. Turn on
+**Separate EQ for each mode** in the sidebar, then choose a preset for ANC, Transparency and Off. Picking another
+preset while in a mode makes it that mode's choice.
+
+It also follows the headset's own ANC button, within about two seconds. This is off by default and works only while
+Maxwell Studio is running, including minimized.
+
+### Head tracking view
+
+![Head tracking view](docs/head-tracking.png)
+
+Click the person icon next to the settings gear to see your head movements live, as a mirror or from behind, with turn,
+nod and tilt angles. Press Space to recenter if it drifts, and Esc to leave.
+
+It is only a display: there is no spatial audio, and it never changes the sound. Tracking runs only while the view is
+open and the window is not minimized.
 
 ## Requirements
 
@@ -68,8 +89,10 @@ GadgetryTech's B&K 5128 measurements on [headphonedatabase.com](https://headphon
 
 ## Tests
 
-`cargo test` uses a simulated headset. One extra test, ignored by default, changes and restores settings on
-a real one: `cargo test live_ -- --ignored --nocapture`.
+`cargo test` uses a simulated headset. Two extra tests, ignored by default, use a real one. Run them one at a time:
+
+- `cargo test live_round -- --ignored --nocapture` changes and restores settings.
+- `cargo test live_head -- --ignored --nocapture` prints 20 seconds of head tracking.
 
 ## License
 

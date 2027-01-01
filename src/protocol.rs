@@ -1,6 +1,7 @@
 //! Packets for the Maxwell 2 ANC. Everything sent to the headset is built by `Request::packet`,
 //! so commands outside this list cannot be sent. See docs/protocol.md.
 use crate::eq::{Band, Bands, Kind, BANDS};
+use crate::head::Quat;
 
 pub const VID: u16 = 0x3329;
 pub const DONGLE: u16 = 0x4BA9;
@@ -85,6 +86,8 @@ pub enum Request {
     Select(u8),
     ReadSlot(u8),
     WriteBand(u8, u8, Band),
+    /// Stream head orientation. Read it with `pose`.
+    HeadTracking(bool),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -115,6 +118,7 @@ impl Request {
                 (0x2C82, vec![0x01, 0, on, 0, lo, hi, on, 0, lo, hi])
             }
             Request::Set(k, v) => (0x0900, vec![enum_key(k)?, 0, v as u8]),
+            Request::HeadTracking(on) => (0x0900, vec![0x2E, 0, if on { 0x80 } else { 0 }]),
             Request::SidetoneMax => (0x0901, vec![0x2D, 0]),
             Request::MicMuted => (0x0901, vec![0x22, 0]),
             Request::Battery => (0x0CD6, vec![0]),
@@ -191,7 +195,7 @@ impl Request {
     fn value(&self, d: &[u8]) -> Option<Reply> {
         let byte = |i: usize| d.get(i).map(|v| Reply::Value(*v as u16));
         match *self {
-            Request::Set(..) | Request::Select(_) | Request::WriteBand(..) => Some(Reply::Done),
+            Request::Set(..) | Request::Select(_) | Request::WriteBand(..) | Request::HeadTracking(_) => Some(Reply::Done),
             Request::Get(Key::AutoOff) => {
                 let secs = u16::from_le_bytes([*d.get(5)?, *d.get(6)?]);
                 Some(Reply::Value(if *d.get(3)? == 0 { 0 } else { secs / 60 }))
@@ -211,6 +215,14 @@ impl Request {
             Request::ReadSlot(_) => parse_bands(&d[1..]).map(|b| Reply::Bands(Box::new(b))),
         }
     }
+}
+
+/// Head orientation from input report 10: w, x, y, z.
+pub fn pose(report: &[u8]) -> Option<Quat> {
+    if report.len() < 17 || report[0] != 10 {
+        return None;
+    }
+    Quat::checked(std::array::from_fn(|i| f32::from_le_bytes(report[1 + i * 4..5 + i * 4].try_into().unwrap())))
 }
 
 fn enum_key(k: Key) -> Option<u8> {
@@ -304,6 +316,8 @@ mod tests {
         sends(Request::Get(Key::MicLevel), "06 08 80 05 5a 04 00 01 09 35 00");
         sends(Request::DongleVersion, "06 07 00 05 5a 03 00 07 1c 00");
         sends(Request::Select(2), "06 08 80 05 5a 04 00 30 2e 0c 02");
+        sends(Request::HeadTracking(true), "06 09 80 05 5a 05 00 00 09 2e 00 80");
+        sends(Request::HeadTracking(false), "06 09 80 05 5a 05 00 00 09 2e 00 00");
         sends(Request::ReadSlot(9), "06 09 80 05 5a 05 00 30 2e 32 09 0a");
     }
 
@@ -324,6 +338,17 @@ mod tests {
         let version = "05 5d 0d 00 07 1c 00 00 08 76 31 2e 30 2e 35 2e 37";
         assert_eq!(reads(Request::HeadsetVersion, version), Reply::Text("v1.0.5.7".into()));
         assert_eq!(reads(Request::WriteBand(6, 0, crate::eq::flat()[0]), "05 5b 05 00 30 2e 0b 00 00"), Reply::Done);
+    }
+
+    #[test]
+    fn head_orientation() {
+        let p = hex("0a 00 00 00 00 00 00 80 3f 00 00 00 00 00 00 00 00");
+        assert_eq!(pose(&p), Some(Quat([0.0, 1.0, 0.0, 0.0])));
+        assert_eq!(pose(&p[..16]), None);
+        let mut other = p.clone();
+        other[0] = 7;
+        assert_eq!(pose(&other), None);
+        assert_eq!(pose(&[10; 17]), None);
     }
 
     #[test]
